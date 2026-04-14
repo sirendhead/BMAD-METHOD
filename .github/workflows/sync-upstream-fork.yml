@@ -1,0 +1,121 @@
+# ============================================================
+# Sync fork from upstream (bmad-code-org/BMAD-METHOD)
+#
+# This workflow lives ONLY in our private fork. It runs daily
+# and whenever manually triggered, fetches upstream main, and
+# either fast-forwards the fork's main or opens a PR if the
+# merge is not clean.
+#
+# Why it's in the fork (not in warp-open):
+# - Single source of truth: fork's main == the version we use
+# - No secrets or cross-repo reach needed
+# - GitHub-hosted runners handle all git work; no local state
+# - Conflicts surface as PRs on the fork, reviewable normally
+# ============================================================
+
+name: Sync fork from upstream
+
+on:
+  schedule:
+    # 06:00 UTC daily
+    - cron: "0 6 * * *"
+  workflow_dispatch: {}
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout fork
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Configure git identity
+        run: |
+          git config user.name "bmad-upstream-sync[bot]"
+          git config user.email "bmad-upstream-sync@users.noreply.github.com"
+
+      - name: Add upstream remote
+        run: |
+          git remote add upstream https://github.com/bmad-code-org/BMAD-METHOD.git
+          git fetch upstream --tags --prune
+
+      - name: Compute drift
+        id: drift
+        run: |
+          BEHIND=$(git rev-list --count HEAD..upstream/main)
+          AHEAD=$(git rev-list --count upstream/main..HEAD)
+          LOCAL_SHA=$(git rev-parse HEAD)
+          REMOTE_SHA=$(git rev-parse upstream/main)
+          LATEST_TAG=$(git tag -l "v*" --sort=-v:refname | head -n 1)
+          echo "behind=$BEHIND"   >> "$GITHUB_OUTPUT"
+          echo "ahead=$AHEAD"     >> "$GITHUB_OUTPUT"
+          echo "local=$LOCAL_SHA" >> "$GITHUB_OUTPUT"
+          echo "remote=$REMOTE_SHA" >> "$GITHUB_OUTPUT"
+          echo "tag=$LATEST_TAG"  >> "$GITHUB_OUTPUT"
+          echo "Drift: $BEHIND behind, $AHEAD ahead, latest tag $LATEST_TAG"
+
+      - name: Already in sync — exit
+        if: steps.drift.outputs.behind == '0'
+        run: echo "Fork is up to date with upstream/main."
+
+      - name: Attempt fast-forward merge
+        if: steps.drift.outputs.behind != '0'
+        id: ff
+        continue-on-error: true
+        run: |
+          set +e
+          git merge --ff-only upstream/main
+          MERGE_RC=$?
+          echo "merge_rc=$MERGE_RC" >> "$GITHUB_OUTPUT"
+          exit 0
+
+      - name: Push fast-forward
+        if: steps.ff.outputs.merge_rc == '0'
+        run: |
+          git push origin main
+          echo "Fast-forwarded ${{ steps.drift.outputs.behind }} commits to fork main."
+
+      - name: Open PR on conflict
+        if: steps.ff.outputs.merge_rc != '0'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          BRANCH="sync/upstream-${{ steps.drift.outputs.remote }}"
+          git checkout -b "$BRANCH" || git checkout "$BRANCH"
+          git reset --hard HEAD
+          set +e
+          git merge --no-ff --no-commit upstream/main
+          git add -A || true
+          git commit -m "sync: merge upstream/main (${{ steps.drift.outputs.remote }})" || true
+          git push -u origin "$BRANCH" --force
+          gh pr create \
+            --base main \
+            --head "$BRANCH" \
+            --title "Sync upstream: ${{ steps.drift.outputs.behind }} commits behind (latest tag ${{ steps.drift.outputs.tag }})" \
+            --body "Automated sync from upstream \`bmad-code-org/BMAD-METHOD\` failed fast-forward merge — resolve conflicts in this PR and merge when ready.
+
+            **Drift:** ${{ steps.drift.outputs.behind }} commits behind, ${{ steps.drift.outputs.ahead }} ahead
+            **Local HEAD:** \`${{ steps.drift.outputs.local }}\`
+            **Upstream HEAD:** \`${{ steps.drift.outputs.remote }}\`
+            **Latest tag:** \`${{ steps.drift.outputs.tag }}\`" \
+            || echo "PR may already exist for this branch"
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "## BMAD upstream sync"
+            echo ""
+            echo "- **behind:** ${{ steps.drift.outputs.behind }}"
+            echo "- **ahead:** ${{ steps.drift.outputs.ahead }}"
+            echo "- **local HEAD:** \`${{ steps.drift.outputs.local }}\`"
+            echo "- **upstream HEAD:** \`${{ steps.drift.outputs.remote }}\`"
+            echo "- **latest tag:** \`${{ steps.drift.outputs.tag }}\`"
+            echo "- **fast-forward merge rc:** \`${{ steps.ff.outputs.merge_rc || 'n/a' }}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
