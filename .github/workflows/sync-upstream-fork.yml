@@ -3,14 +3,21 @@
 #
 # This workflow lives ONLY in our private fork. It runs daily
 # and whenever manually triggered, fetches upstream main, and
-# either fast-forwards the fork's main or opens a PR if the
-# merge is not clean.
+# MERGES upstream/main into the fork's main then pushes. Only
+# when the merge conflicts does it fall back to opening a PR.
 #
-# Why it's in the fork (not in warp-open):
+# Why a real merge (not --ff-only):
+# - The fork carries its own commit (this workflow file), so the
+#   fork's main is never a strict ancestor of upstream/main and a
+#   fast-forward can NEVER succeed. ff-only made every run open a
+#   throwaway sync/* PR while main never advanced. A normal merge
+#   advances main automatically and keeps the fork-only files.
+#
+# Why it's in the fork (not elsewhere):
 # - Single source of truth: fork's main == the version we use
 # - No secrets or cross-repo reach needed
 # - GitHub-hosted runners handle all git work; no local state
-# - Conflicts surface as PRs on the fork, reviewable normally
+# - Real conflicts surface as PRs on the fork, reviewable normally
 # ============================================================
 
 name: Sync fork from upstream
@@ -64,25 +71,29 @@ jobs:
         if: steps.drift.outputs.behind == '0'
         run: echo "Fork is up to date with upstream/main."
 
-      - name: Attempt fast-forward merge
+      - name: Attempt clean merge
         if: steps.drift.outputs.behind != '0'
-        id: ff
+        id: merge
         continue-on-error: true
         run: |
           set +e
-          git merge --ff-only upstream/main
+          git merge --no-edit upstream/main
           MERGE_RC=$?
+          if [ "$MERGE_RC" -ne 0 ]; then
+            echo "Merge conflicted (rc=$MERGE_RC) — aborting to leave the tree clean for the PR fallback."
+            git merge --abort || true
+          fi
           echo "merge_rc=$MERGE_RC" >> "$GITHUB_OUTPUT"
           exit 0
 
-      - name: Push fast-forward
-        if: steps.ff.outputs.merge_rc == '0'
+      - name: Push merge
+        if: steps.merge.outputs.merge_rc == '0'
         run: |
           git push origin main
-          echo "Fast-forwarded ${{ steps.drift.outputs.behind }} commits to fork main."
+          echo "Synced ${{ steps.drift.outputs.behind }} commits from upstream into fork main."
 
       - name: Open PR on conflict
-        if: steps.ff.outputs.merge_rc != '0'
+        if: steps.merge.outputs.merge_rc != '0' && steps.drift.outputs.behind != '0'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -98,7 +109,7 @@ jobs:
             --base main \
             --head "$BRANCH" \
             --title "Sync upstream: ${{ steps.drift.outputs.behind }} commits behind (latest tag ${{ steps.drift.outputs.tag }})" \
-            --body "Automated sync from upstream \`bmad-code-org/BMAD-METHOD\` failed fast-forward merge — resolve conflicts in this PR and merge when ready.
+            --body "Automated sync from upstream \`bmad-code-org/BMAD-METHOD\` could not merge cleanly — resolve conflicts in this PR and merge when ready.
 
             **Drift:** ${{ steps.drift.outputs.behind }} commits behind, ${{ steps.drift.outputs.ahead }} ahead
             **Local HEAD:** \`${{ steps.drift.outputs.local }}\`
@@ -117,5 +128,5 @@ jobs:
             echo "- **local HEAD:** \`${{ steps.drift.outputs.local }}\`"
             echo "- **upstream HEAD:** \`${{ steps.drift.outputs.remote }}\`"
             echo "- **latest tag:** \`${{ steps.drift.outputs.tag }}\`"
-            echo "- **fast-forward merge rc:** \`${{ steps.ff.outputs.merge_rc || 'n/a' }}\`"
+            echo "- **merge rc:** \`${{ steps.merge.outputs.merge_rc || 'n/a' }}\`"
           } >> "$GITHUB_STEP_SUMMARY"
